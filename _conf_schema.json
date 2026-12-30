@@ -1,0 +1,20 @@
+{
+  "proxy": {
+    "description": "可选网络代理地址",
+    "type": "string",
+    "default": "",
+    "hint": "例如 http://mihomo:7890 或 socks5://127.0.0.1:7890；留空使用 HTTP_PROXY/HTTPS_PROXY 等环境配置，未配置则直连。"
+  },
+  "request_timeout": {
+    "description": "每次网络请求的超时秒数",
+    "type": "int",
+    "default": 20,
+    "hint": "范围 1–120 秒，适用于 BGM 接口与封面下载。"
+  },
+  "max_retries": {
+    "description": "首次请求失败后的额外重试次数",
+    "type": "int",
+    "default": 3,
+    "hint": "范围 0–5；0 仍会请求一次。网络异常、429 和临时服务端错误会重试。"
+  }
+}

@@ -1,0 +1,8 @@
+name: astrbot_plugin_bgm_weekly
+display_name: BGM 本周新番
+desc: 每周一北京时间 01:00 更新日本 TV 动画海报墙，整周复用同一张图片
+help: /本周新番
+version: v1.1.1
+author: ma114514
+repo: https://github.com/ma114514/astrbot_plugin_bgm_weekly
+astrbot_version: ">=4.28.0,<5"
