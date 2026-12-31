@@ -1,10 +1,12 @@
 import asyncio
 import datetime as dt
 import hashlib
+import json
+import os
 import unittest
 from unittest.mock import patch
 
-from astrbot_plugin_bgm_weekly.models import BEIJING
+from astrbot_plugin_bgm_weekly.models import BEIJING, WeeklyError
 from astrbot_plugin_bgm_weekly.schedule import next_update, publication_week
 from astrbot_plugin_bgm_weekly.service import REFRESH_RETRY
 import test_service as service_tests
@@ -112,6 +114,193 @@ class WeeklyCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second.data.fetched_at, first.data.fetched_at)
             self.assertEqual(self.calls, [])
             self.assertTrue(second.path.is_file())
+
+    async def test_in_memory_damage_is_rebuilt_once_for_concurrent_queries(self):
+        service = self.make()
+        metadata = self.root / "weekly-wall.json"
+        with patch(
+            "astrbot_plugin_bgm_weekly.service.render_wall", side_effect=fake_render
+        ) as renderer:
+            wall = await service.get_wall()
+            original = wall.path.read_bytes()
+            frozen = json.loads(metadata.read_bytes())["snapshot"]
+            self.calls.clear()
+            self.stamp[0] += 3600
+            for damage in ("truncate", "empty", "overwrite", "replace", "delete"):
+                with self.subTest(damage=damage):
+                    path = wall.path
+                    renderer.reset_mock()
+                    if damage == "delete":
+                        path.unlink()
+                    elif damage == "truncate":
+                        path.write_bytes(original[:12])
+                    elif damage == "empty":
+                        path.write_bytes(b"")
+                    elif damage == "overwrite":
+                        path.write_bytes(b"X" * len(original))
+                    else:
+                        # Even a same-size replacement with a preserved mtime
+                        # must not inherit trust from the old inode.
+                        info = path.stat()
+                        tmp = path.with_suffix(".tmp")
+                        tmp.write_bytes(b"Y" * len(original))
+                        os.utime(tmp, ns=(info.st_atime_ns, info.st_mtime_ns))
+                        os.replace(tmp, path)
+                    results = await asyncio.gather(
+                        *(service.get_wall() for _ in range(32))
+                    )
+                    repaired = results[0]
+                    self.assertTrue(all(item is repaired for item in results))
+                    self.assertFalse(repaired.refresh_failed)
+                    self.assertEqual(repaired.path.read_bytes(), original)
+                    self.assertEqual(repaired.data, wall.data)
+                    state = json.loads(metadata.read_bytes())
+                    self.assertEqual(state["image_name"], repaired.path.name)
+                    self.assertEqual(state["snapshot"], frozen)
+                    self.assertEqual(
+                        state["image_sha256"], hashlib.sha256(original).hexdigest()
+                    )
+                    self.assertEqual((await service.get_wall()).path, repaired.path)
+                    renderer.assert_called_once()
+                    self.assertFalse(self.calls)
+                    wall = repaired
+            renderer.reset_mock()
+            restored = await self.make().get_wall()
+            self.assertEqual(restored.path, wall.path)
+            renderer.assert_not_called()
+            self.assertFalse(self.calls)
+
+    async def test_unchanged_file_skips_hash_and_timestamp_change_only_rechecks_once(
+        self,
+    ):
+        service = self.make()
+        with patch(
+            "astrbot_plugin_bgm_weekly.service.render_wall", side_effect=fake_render
+        ) as renderer:
+            wall = await service.get_wall()
+            self.calls.clear()
+            with patch("hashlib.file_digest", wraps=hashlib.file_digest) as digest:
+                for _ in range(3):
+                    self.assertEqual((await service.get_wall()).path, wall.path)
+                digest.assert_not_called()
+                info = wall.path.stat()
+                os.utime(wall.path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+                for _ in range(3):
+                    self.assertEqual((await service.get_wall()).path, wall.path)
+                digest.assert_called_once()
+            renderer.assert_called_once()
+            self.assertFalse(self.calls)
+
+    async def test_replacement_during_hash_does_not_cache_a_mismatched_stamp(self):
+        service = self.make()
+        with patch(
+            "astrbot_plugin_bgm_weekly.service.render_wall", side_effect=fake_render
+        ) as renderer:
+            first = await service.get_wall()
+            original = first.path.read_bytes()
+            self.calls.clear()
+            info = first.path.stat()
+            os.utime(
+                first.path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000)
+            )
+            file_digest = hashlib.file_digest
+
+            def replace_after_hash(stream, algorithm):
+                digest = file_digest(stream, algorithm)
+                if stream.name == str(first.path):
+                    tmp = first.path.with_suffix(".other")
+                    tmp.write_bytes(b"Z" * len(original))
+                    os.replace(tmp, first.path)
+                return digest
+
+            with patch("hashlib.file_digest", side_effect=replace_after_hash):
+                result = await service.get_wall()
+            self.assertEqual(renderer.call_count, 2)
+            self.assertEqual(result.path.read_bytes(), original)
+            self.assertEqual((await service.get_wall()).path, result.path)
+            self.assertFalse(self.calls)
+
+    async def test_failed_repair_never_returns_corruption_or_overwrites_snapshot(self):
+        service = self.make()
+        metadata = self.root / "weekly-wall.json"
+        with patch(
+            "astrbot_plugin_bgm_weekly.service.render_wall", side_effect=fake_render
+        ):
+            first = await service.get_wall()
+            original = first.path.read_bytes()
+            frozen = metadata.read_bytes()
+            first.path.write_bytes(b"truncated")
+            self.calls.clear()
+            with patch(
+                "astrbot_plugin_bgm_weekly.service.atomic_write",
+                side_effect=PermissionError(),
+            ):
+                with self.assertRaisesRegex(WeeklyError, "缓存保存失败"):
+                    await service.get_wall()
+            self.assertEqual(metadata.read_bytes(), frozen)
+            self.assertEqual(list(first.path.parent.iterdir()), [first.path])
+            with patch(
+                "astrbot_plugin_bgm_weekly.service.render_wall", side_effect=OSError()
+            ):
+                with self.assertRaisesRegex(WeeklyError, "海报生成失败"):
+                    await service.get_wall()
+            self.assertEqual(metadata.read_bytes(), frozen)
+            repaired = await service.get_wall()
+            self.assertFalse(repaired.refresh_failed)
+            self.assertEqual(repaired.path.read_bytes(), original)
+            self.assertFalse(self.calls)
+
+    async def test_bad_renderer_output_never_becomes_trusted(self):
+        def broken_render(data, covers, path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"invalid image")
+            return path
+
+        service = self.make()
+        with patch(
+            "astrbot_plugin_bgm_weekly.service.render_wall", side_effect=broken_render
+        ):
+            with self.assertRaisesRegex(WeeklyError, "缓存保存失败"):
+                await service.get_wall()
+        self.assertFalse((self.root / "weekly-wall.json").exists())
+        self.assertEqual(list((self.root / "images").iterdir()), [])
+
+    async def test_damaged_fallback_is_repaired_without_resetting_weekly_backoff(self):
+        service = self.make()
+        with patch(
+            "astrbot_plugin_bgm_weekly.service.render_wall", side_effect=fake_render
+        ) as renderer:
+            first = await service.get_wall()
+            original = first.path.read_bytes()
+            self.calls.clear()
+            self.stamp[0] = dt.datetime(2026, 10, 19, 1, tzinfo=BEIJING).timestamp()
+
+            async def fail_refresh():
+                first.path.write_bytes(b"damaged during refresh")
+                raise WeeklyError("offline")
+
+            with patch.object(
+                service, "_fetch_snapshot", side_effect=fail_refresh
+            ) as fetch:
+                fallback = await service.get_wall()
+                self.assertTrue(fallback.refresh_failed)
+                self.assertEqual(fallback.data, first.data)
+                self.assertIn("2026-10-12", fallback.note)
+                self.assertEqual(fallback.path.read_bytes(), original)
+                fallback.path.unlink()
+                self.stamp[0] += REFRESH_RETRY - 1
+                second = await service.get_wall()
+                self.assertTrue(second.refresh_failed)
+                self.assertEqual(second.path.read_bytes(), original)
+                self.assertEqual((await service.get_wall()).path, second.path)
+                fetch.assert_awaited_once()
+                self.assertEqual(renderer.call_count, 3)
+                self.assertFalse(self.calls)
+            self.stamp[0] += 1
+            fresh = await service.get_wall()
+            self.assertFalse(fresh.refresh_failed)
+            self.assertEqual(fresh.data.start, dt.date(2026, 10, 19))
+            self.assertEqual(self.calls.count("/calendar"), 1)
 
     async def test_corrupt_image_on_restart_rebuilds_without_refetching_week_data(self):
         service = self.make()

@@ -46,6 +46,8 @@ async def exercise(root: Path, archive: Path, cache: Path):
     assert name == Path(name).name and name.startswith("weekly-")
     (dest / "images").mkdir()
     shutil.copyfile(cache / "images" / name, dest / "images" / name)
+    if (cache / "covers").is_dir():
+        shutil.copytree(cache / "covers", dest / "covers")
     received = []
 
     class Peer:
@@ -138,6 +140,7 @@ async def exercise(root: Path, archive: Path, cache: Path):
         meta = context.get_registered_star(NAME)
         try:
             assert meta.activated and meta.star_cls._service is not None
+            assert meta.name == NAME and meta.version == "v1.1.2"
             assert Path(meta.module.__file__).is_relative_to(root / "data/plugins")
             assert meta.config["proxy"] == ""
             scheduler = PipelineScheduler(
@@ -146,9 +149,37 @@ async def exercise(root: Path, archive: Path, cache: Path):
             await scheduler.initialize()
             await dispatch("group", 1)
             assert received == [("send_group_msg", 123, None)], received
+            # Damage the in-memory hit without changing its length. Two actual
+            # command invocations must share one redraw of the frozen snapshot.
+            service = meta.star_cls._service
+            module = sys.modules[type(service).__module__]
+            poster = dest / "images" / name
+            with poster.open("r+b") as stream:
+                stream.write(b"damaged")
+            with patch.object(
+                module, "render_wall", wraps=module.render_wall
+            ) as render:
+                await asyncio.gather(dispatch("group", 2), dispatch("private", 3))
+                render.assert_called_once()
+                assert len(received) == 3, received
+                assert ("send_group_msg", 123, None) in received[1:]
+                assert ("send_private_msg", None, 22) in received[1:]
+                await dispatch("group", 4)
+                assert received[3:] == [("send_group_msg", 123, None)], received
+                render.assert_called_once()
+            repaired = json.loads(
+                (dest / "weekly-wall.json").read_text(encoding="utf-8")
+            )
+            assert repaired["snapshot"] == state["snapshot"]
+            assert repaired["image_sha256"] == state["image_sha256"]
+            assert repaired["image_name"] != name
             assert await manager.reload(NAME) == (True, None)
-            await dispatch("private", 2)
-            assert received[1:] == [("send_private_msg", None, 22)], received
+            await dispatch("private", 5)
+            assert received[4:] == [("send_private_msg", None, 22)], received
+            after_reload = json.loads(
+                (dest / "weekly-wall.json").read_text(encoding="utf-8")
+            )
+            assert after_reload == repaired
             network.assert_not_called()
         finally:
             await manager.turn_off_plugin(NAME)
@@ -175,5 +206,5 @@ if __name__ == "__main__":
         sys.path.insert(0, directory)
         asyncio.run(run(root, Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()))
     print(
-        "AstrBot 4.28.0 ZIP installation, group/private image delivery and reload passed."
+        "AstrBot 4.28.0 ZIP installation, single repair, group/private delivery and reload passed."
     )

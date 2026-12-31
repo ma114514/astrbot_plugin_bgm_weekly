@@ -19,10 +19,11 @@ import json
 import logging
 import math
 import os
+import stat
 import time
 import uuid
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -41,7 +42,7 @@ from .renderer import render_wall
 from .schedule import next_update, publication_week
 
 API_BASE = "https://api.bgm.tv"
-USER_AGENT = "ma114514/astrbot_plugin_bgm_weekly/1.1.1 (https://github.com/ma114514/astrbot_plugin_bgm_weekly)"
+USER_AGENT = "ma114514/astrbot_plugin_bgm_weekly/1.1.2 (https://github.com/ma114514/astrbot_plugin_bgm_weekly)"
 REFRESH_RETRY = 10 * 60
 COVER_TTL = 30 * 86400
 MAX_BYTES = 8 * 1024 * 1024
@@ -91,6 +92,44 @@ class WallResult:
             else ""
         )
         return " ".join(part for part in (self.data.note, extra) if part)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImageStamp:
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    device: int
+    inode: int
+
+    @classmethod
+    def read(cls, path: Path) -> _ImageStamp:
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise ValueError("Missing or empty poster")
+        return cls(
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino
+        )
+
+
+def _inspect_poster(
+    path: Path, expected: str | None = None, previous: _ImageStamp | None = None
+) -> tuple[_ImageStamp, str]:
+    """Only trust unchanged files verified in this process."""
+    stamp = _ImageStamp.read(path)
+    if expected is not None and stamp == previous:
+        return stamp, expected
+
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if expected is not None and digest != expected:
+            raise ValueError("Poster digest mismatch")
+        stream.seek(0)
+        with Image.open(stream) as image:
+            image.verify()
+    if _ImageStamp.read(path) != stamp:
+        raise OSError("Poster changed during verification")
+    return stamp, digest
 
 
 def atomic_write(path: Path, content: bytes) -> None:
@@ -150,6 +189,7 @@ class WeeklyService:
         self._task: asyncio.Task | None = None
         self._state: dict | None = None
         self._artifact: WallResult | None = None
+        self._stamp: _ImageStamp | None = None
         self._scheduler: asyncio.Task | None = None
         self._retry_at = 0.0
         self._closed = False
@@ -328,20 +368,28 @@ class WeeklyService:
         except (OSError, ValueError, KeyError, TypeError, AttributeError, WeeklyError):
             return None
 
-    def _load_artifact(self, state: dict) -> WallResult | None:
+    async def _saved_wall(self, state: dict, cycle: dt.date) -> WallResult:
         path = self.data_dir / "images" / state["image_name"]
         try:
-            if hashlib.sha256(path.read_bytes()).hexdigest() != state["image_sha256"]:
-                return None
-            with Image.open(path) as image:
-                image.verify()
-            cycle = dt.date.fromisoformat(state["cycle_start"])
-            data = build_weekly_data(
-                state["snapshot"], dt.datetime.combine(cycle, dt.time(1), BEIJING)
+            stamp, _ = await asyncio.to_thread(
+                _inspect_poster, path, state["image_sha256"], self._stamp
             )
-            return WallResult(path.resolve(), data)
-        except (OSError, ValueError):
-            return None
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            # Keep the frozen snapshot but never return the damaged artifact,
+            # even if saving its replacement fails.
+            self._artifact = None
+            self._stamp = None
+            return await self._publish(cycle)
+
+        if self._artifact is None:
+            data = await asyncio.to_thread(
+                build_weekly_data,
+                state["snapshot"],
+                dt.datetime.combine(cycle, dt.time(1), BEIJING),
+            )
+            self._artifact = WallResult(path.absolute(), data)
+        self._stamp = stamp
+        return self._artifact
 
     async def _fetch_snapshot(self) -> dict:
         calendar = await self._json("/calendar")
@@ -439,8 +487,9 @@ class WeeklyService:
                 for path in folder.iterdir():
                     try:
                         if (
-                            self._artifact is not None
-                            and path.resolve() == self._artifact.path
+                            subdir == "images"
+                            and self._state is not None
+                            and path.name == self._state["image_name"]
                         ):
                             continue
                         if path.is_file() and self.clock() - path.stat().st_mtime > ttl:
@@ -453,25 +502,29 @@ class WeeklyService:
         cycle = publication_week(now)
         if self._state is None:
             self._state = await asyncio.to_thread(self._load_state)
-        if self._artifact is None and self._state is not None:
-            self._artifact = await asyncio.to_thread(self._load_artifact, self._state)
-        if self._artifact is not None and self._artifact.path.is_file():
-            if self._artifact.data.start == cycle:
-                return self._artifact
-            if self.clock() < self._retry_at:
-                return WallResult(
-                    self._artifact.path, self._artifact.data, refresh_failed=True
-                )
-        try:
+        if self._state is None:
             return await self._publish(cycle)
-        except Exception:
-            self._retry_at = self.clock() + REFRESH_RETRY
-            if self._artifact is not None and self._artifact.path.is_file():
-                self.log.warning("[BGM周历] 新一周更新失败，保留上次成功的海报")
-                return WallResult(
-                    self._artifact.path, self._artifact.data, refresh_failed=True
+
+        saved_cycle = dt.date.fromisoformat(self._state["cycle_start"])
+        if saved_cycle == cycle:
+            return await self._saved_wall(self._state, saved_cycle)
+
+        if self.clock() >= self._retry_at:
+            try:
+                fresh = await self._publish(cycle)
+            except Exception as exc:
+                self._retry_at = self.clock() + REFRESH_RETRY
+                self.log.warning(
+                    "[BGM周历] 新一周更新失败，尝试使用上次海报：%s", type(exc).__name__
                 )
-            raise
+            else:
+                self._retry_at = 0.0
+                return fresh
+
+        # Recheck after a potentially slow refresh, including during backoff.
+        # Repairing the previous week must not reset this week's retry timer.
+        fallback = await self._saved_wall(self._state, saved_cycle)
+        return replace(fallback, refresh_failed=True)
 
     async def _publish(self, cycle: dt.date) -> WallResult:
         # If a current poster was deleted/damaged, rebuild from that week's frozen
@@ -500,28 +553,29 @@ class WeeklyService:
             raise WeeklyError(
                 "海报生成失败，请检查插件字体文件和数据目录权限。"
             ) from exc
-        state = {
-            "version": 2,
-            "cycle_start": str(cycle),
-            "image_name": path.name,
-            "image_sha256": await asyncio.to_thread(
-                lambda: hashlib.sha256(path.read_bytes()).hexdigest()
-            ),
-            "snapshot": snapshot,
-        }
         try:
+            stamp, digest = await asyncio.to_thread(_inspect_poster, path)
+            state = {
+                "version": 2,
+                "cycle_start": str(cycle),
+                "image_name": path.name,
+                "image_sha256": digest,
+                "snapshot": snapshot,
+            }
             await asyncio.to_thread(
                 atomic_write,
                 self.data_dir / "weekly-wall.json",
                 json.dumps(state, ensure_ascii=False).encode(),
             )
-        except OSError as exc:
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise WeeklyError("周海报缓存保存失败，请检查插件数据目录权限。") from exc
+            raise WeeklyError(
+                "周海报缓存保存失败，请检查图片文件和数据目录权限。"
+            ) from exc
         self._state = state
-        self._artifact = WallResult(path.resolve(), data)
-        self._retry_at = 0.0
+        self._artifact = WallResult(path.absolute(), data)
+        self._stamp = stamp
         return self._artifact

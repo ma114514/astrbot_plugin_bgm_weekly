@@ -8,7 +8,7 @@ from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.star import Context, Star, StarTools
 
 from .models import WeeklyError
 from .service import Settings, WeeklyService
@@ -16,11 +16,10 @@ from .service import Settings, WeeklyService
 PLUGIN_NAME = "astrbot_plugin_bgm_weekly"
 
 
-@register(PLUGIN_NAME, "ma114514", "BGM 本周日本 TV 动画七列海报墙", "1.1.1")
 class BgmWeeklyPlugin(Star):
-    def __init__(self, context: Context, config: AstrBotConfig | dict | None = None):
+    def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
-        self.config = config if config is not None else {}
+        self.config = config
         self._service: WeeklyService | None = None
         self._init_lock = asyncio.Lock()
         self._closed = False

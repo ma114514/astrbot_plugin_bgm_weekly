@@ -45,7 +45,6 @@ class PluginContractTests(unittest.IsolatedAsyncioTestCase):
         star.Star = Star
         star.Context = object
         star.StarTools = types.SimpleNamespace(get_data_dir=Mock())
-        star.register = lambda *args: lambda cls: cls
         cls.stubs = patch.dict(
             sys.modules,
             {
